@@ -1,0 +1,22 @@
+# Build outputs
+build/
+*.o
+*.dSYM/
+
+# Campaign results and audit records
+results/
+audit/
+/tests/fallback-cost/reproduction/
+/tests/fallback-cost/rebuild/
+/tests/fallback-cost/physical-m5/
+
+# AArch64 fallback self-test outputs
+/fallback/final/c384-selftest
+/fallback/final/c320-selftest
+/fallback/final/selftest/compiler.txt
+/fallback/final/selftest/RESULTS.md
+
+# Host files
+.DS_Store
+__pycache__/
+*.pyc
