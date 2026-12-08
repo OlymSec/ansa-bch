@@ -1,0 +1,302 @@
+TARGET ?= bch_section5_stm32
+CPU_HZ ?= 168000000
+CORE_ITERS ?= 100
+WRAPPER_ITERS ?= 100
+WSR_ITERS ?= 3
+SELFTEST_RANDOM_TRIALS ?= 2
+BCH_RAMLOG ?= 0
+TIMING ?= 0
+TIMING_SAMPLES ?= 100000
+TIMING_REPETITIONS ?= 3
+TIMING_BAUD ?= 115200
+TIMING_TABLE9 ?= 0
+TIMING_TABLE9_ONLY ?= 0
+TIMING_CODE_MASK ?= 3
+TIMING_CHUNK_SAMPLES ?= 1000
+TIMING_CHUNKS ?= 100
+TIMING_CHUNK_OUT ?= build/timing-final/tables67-chunked
+LEAKY_FASTPATH ?= 0
+TIMING_FRONTEND_PAD ?= 0
+OPT ?= -O3
+BCH_OPT ?= -O3
+BCH_IMPL ?= local-opt
+
+ANSA_LITE_ROOT ?= ../ansa_lite
+M4 := $(ANSA_LITE_ROOT)/m4
+ifeq ($(TIMING),1)
+BUILD ?= build/timing
+else
+BUILD ?= build
+endif
+ELF := $(BUILD)/$(TARGET).elf
+BIN := $(BUILD)/$(TARGET).bin
+MAP := $(BUILD)/$(TARGET).map
+
+OPENCM3DIR ?= ../../../dilithium/dilithium-cortexm-master/libopencm3
+OPENCM3LIB := $(OPENCM3DIR)/lib/libopencm3_stm32f4.a
+LOCAL_TOOLCHAIN := $(HOME)/olym/toolchain/arm-gnu-toolchain-13.2.Rel1-x86_64-arm-none-eabi/bin
+PREFIX ?= $(if $(wildcard $(LOCAL_TOOLCHAIN)/arm-none-eabi-gcc),$(LOCAL_TOOLCHAIN)/arm-none-eabi,arm-none-eabi)
+CC := $(PREFIX)-gcc
+OBJCOPY := $(PREFIX)-objcopy
+SIZE := $(PREFIX)-size
+FLASH_BACKEND ?= openocd
+OPENOCD ?= openocd
+OPENOCD_INTERFACE ?= interface/stlink-v2.cfg
+OPENOCD_TARGET ?= target/stm32f4x.cfg
+OPENOCD_FLASH_ADDR ?= 0x08000000
+
+ARCH := -mthumb -mcpu=cortex-m4 -mfloat-abi=hard -mfpu=fpv4-sp-d16
+COMMON := -g3 -Wall -Wextra -Werror -std=c99 -ffunction-sections \
+	-fdata-sections -fno-common -fstack-usage -fcallgraph-info=su $(ARCH)
+INCLUDES := -Isrc -I$(M4) -I$(ANSA_LITE_ROOT)/include -Ivendor/wsr \
+	-Ivendor/primary/c384/src/ansa1 -Ivendor/primary/c320/src/ansa1536 \
+	-I$(OPENCM3DIR)/include
+DEFINES := -DSTM32F4 -DSTM32F407xx -DSTM32_CPU_HZ=$(CPU_HZ)ULL \
+	-DBCH_SECTION5_CORE_ITERS=$(CORE_ITERS)U \
+	-DBCH_SECTION5_WRAPPER_ITERS=$(WRAPPER_ITERS)U \
+	-DBCH_SECTION5_WSR_ITERS=$(WSR_ITERS)U \
+	-DBCH_SECTION5_SELFTEST_RANDOM_TRIALS=$(SELFTEST_RANDOM_TRIALS)U \
+	-DBCH_SECTION5_RAMLOG=$(BCH_RAMLOG)U
+ifeq ($(TIMING),1)
+DEFINES += -DBCH_SECTION5_TIMING=1 \
+	-DBCH_SECTION5_TIMING_STAGE_HOOKS=1 \
+	-DBCH_SECTION5_TIMING_SAMPLES=$(TIMING_SAMPLES)U \
+	-DBCH_SECTION5_TIMING_REPETITIONS=$(TIMING_REPETITIONS)U \
+	-DBCH_SECTION5_TIMING_TABLE9=$(TIMING_TABLE9)U \
+	-DBCH_SECTION5_TIMING_TABLE9_ONLY=$(TIMING_TABLE9_ONLY)U \
+	-DBCH_SECTION5_TIMING_CODE_MASK=$(TIMING_CODE_MASK)U \
+	-DSTM32_USART_BAUD=$(TIMING_BAUD)U
+ifeq ($(LEAKY_FASTPATH),1)
+DEFINES += -DANSA_BCH_ALLOW_NON_CT_CLEAN_FASTPATH=1
+endif
+ifeq ($(TIMING_FRONTEND_PAD),1)
+DEFINES += -DBCH_SECTION5_TIMING_FRONTEND_PAD=1
+endif
+endif
+CFLAGS := $(OPT) $(COMMON) $(INCLUDES) $(DEFINES)
+LDFLAGS := --static -Wl,--start-group -lc -lgcc -lnosys -Wl,--end-group \
+	-Tstm32f407.ld -nostartfiles -Wl,--gc-sections -Wl,--print-memory-usage \
+	-Wl,-Map,$(MAP) $(ARCH) -L$(OPENCM3DIR)/lib -lm -lopencm3_stm32f4
+
+ifeq ($(BCH_IMPL),local-opt)
+TABLEFREE_C384_SRC := local_opt/primary/c384/src/ansa1/ansa_bch.c
+TABLEFREE_C384_HDR := local_opt/primary/c384/src/com_lib/ansa_bch_impl.h
+TABLEFREE_C384_INC := -Ilocal_opt/primary/c384/src/ansa1
+TABLEFREE_C320_SRC := local_opt/primary/c320/src/ansa1536/ansa_bch.c
+TABLEFREE_C320_HDR := local_opt/primary/c320/src/com_lib/ansa_bch_impl.h
+TABLEFREE_C320_INC := -Ilocal_opt/primary/c320/src/ansa1536
+else ifeq ($(BCH_IMPL),vendor)
+TABLEFREE_C384_SRC := vendor/primary/c384/src/ansa1/ansa_bch.c
+TABLEFREE_C384_HDR := vendor/primary/c384/src/com_lib/ansa_bch_impl.h
+TABLEFREE_C384_INC := -Ivendor/primary/c384/src/ansa1
+TABLEFREE_C320_SRC := vendor/primary/c320/src/ansa1536/ansa_bch.c
+TABLEFREE_C320_HDR := vendor/primary/c320/src/com_lib/ansa_bch_impl.h
+TABLEFREE_C320_INC := -Ivendor/primary/c320/src/ansa1536
+else
+$(error BCH_IMPL must be local-opt or vendor)
+endif
+
+ifeq ($(TIMING),1)
+OBJS := \
+	$(BUILD)/timing-main.o \
+	$(BUILD)/timing-benchmark.o \
+	$(BUILD)/timing-profile.o
+else
+OBJS := \
+	$(BUILD)/main.o \
+	$(BUILD)/benchmark.o
+endif
+OBJS += \
+	$(BUILD)/hal-stm32f4.o \
+	$(BUILD)/randombytes.o \
+	$(BUILD)/syscalls.o \
+	$(BUILD)/tablefree-c384.o \
+	$(BUILD)/tablefree-c320.o \
+	$(BUILD)/wsr-c384.o \
+	$(BUILD)/wsr-c320.o \
+	$(BUILD)/wsr-field.o
+
+CONFIG_STAMP := $(BUILD)/.build-config
+
+$(CONFIG_STAMP): FORCE | $(BUILD)
+	@tmp="$@.tmp"; \
+	printf '%s\n' \
+		"CPU_HZ=$(CPU_HZ)" \
+		"CORE_ITERS=$(CORE_ITERS)" \
+		"WRAPPER_ITERS=$(WRAPPER_ITERS)" \
+		"WSR_ITERS=$(WSR_ITERS)" \
+		"SELFTEST_RANDOM_TRIALS=$(SELFTEST_RANDOM_TRIALS)" \
+		"BCH_RAMLOG=$(BCH_RAMLOG)" \
+		"TIMING=$(TIMING)" \
+		"TIMING_SAMPLES=$(TIMING_SAMPLES)" \
+		"TIMING_REPETITIONS=$(TIMING_REPETITIONS)" \
+		"TIMING_BAUD=$(TIMING_BAUD)" \
+		"TIMING_TABLE9=$(TIMING_TABLE9)" \
+		"TIMING_TABLE9_ONLY=$(TIMING_TABLE9_ONLY)" \
+		"TIMING_CODE_MASK=$(TIMING_CODE_MASK)" \
+		"LEAKY_FASTPATH=$(LEAKY_FASTPATH)" \
+		"TIMING_FRONTEND_PAD=$(TIMING_FRONTEND_PAD)" \
+		"OPT=$(OPT)" \
+		"BCH_OPT=$(BCH_OPT)" \
+		"BCH_IMPL=$(BCH_IMPL)" > "$$tmp"; \
+	if test -r "$@" && cmp -s "$$tmp" "$@"; then \
+		rm -f "$$tmp"; \
+	else \
+		mv "$$tmp" "$@"; \
+	fi
+
+FORCE:
+
+.PHONY: all clean flash reset monitor test-board timing timing-board \
+	timing-chunked-board size resources host-check verify-vendor FORCE
+
+$(OBJS): $(CONFIG_STAMP)
+
+all: $(BIN)
+
+$(BUILD):
+	mkdir -p $@
+
+$(BUILD)/main.o: src/main.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/benchmark.o: src/benchmark.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/timing-main.o: src/timing_main.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/timing-benchmark.o: src/timing_benchmark.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/timing-profile.o: src/timing_profile.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/resource-roots.o: src/resource_roots.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/hal-stm32f4.o: $(M4)/hal-stm32f4.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/randombytes.o: $(M4)/randombytes.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/syscalls.o: $(M4)/syscalls.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/tablefree-c384.o: $(TABLEFREE_C384_SRC) $(TABLEFREE_C384_HDR) | $(BUILD)
+	$(CC) $(filter-out -O0 -O1 -O2 -O3 -Os -Og,$(CFLAGS)) $(BCH_OPT) \
+		-DANSA1_BCH_LIGHT_TABLES $(TABLEFREE_C384_INC) -c $< -o $@
+
+$(BUILD)/tablefree-c320.o: $(TABLEFREE_C320_SRC) $(TABLEFREE_C320_HDR) | $(BUILD)
+	$(CC) $(filter-out -O0 -O1 -O2 -O3 -Os -Og,$(CFLAGS)) $(BCH_OPT) \
+		-DANSA3_BCH_LIGHT_TABLES $(TABLEFREE_C320_INC) -c $< -o $@
+
+$(BUILD)/wsr-c384.o: vendor/wsr/ansa_wsr_c384.c | $(BUILD)
+	$(CC) $(filter-out -O0 -O1 -O2 -O3 -Os -Og,$(CFLAGS)) $(BCH_OPT) -c $< -o $@
+
+$(BUILD)/wsr-c320.o: vendor/wsr/ansa_wsr_c320.c | $(BUILD)
+	$(CC) $(filter-out -O0 -O1 -O2 -O3 -Os -Og,$(CFLAGS)) $(BCH_OPT) -c $< -o $@
+
+$(BUILD)/wsr-field.o: vendor/wsr/ansa_wsr_masked_field.c | $(BUILD)
+	$(CC) $(filter-out -O0 -O1 -O2 -O3 -Os -Og,$(CFLAGS)) $(BCH_OPT) -c $< -o $@
+
+$(ELF): $(OBJS) $(OPENCM3LIB) stm32f407.ld
+	$(CC) -o $@ $(OBJS) $(LDFLAGS)
+
+$(BIN): $(ELF)
+	$(OBJCOPY) -Obinary $< $@
+	$(SIZE) $<
+
+verify-vendor:
+	sha256sum -c VENDOR-SHA256
+
+host-check:
+	$(MAKE) -f Makefile.host check
+
+resources: $(OBJS) $(BUILD)/resource-roots.o
+	bash scripts/report-resources.sh $(BUILD) $(PREFIX)
+
+size: $(ELF)
+	$(SIZE) -A $<
+
+SERIAL ?= /dev/ttyUSB0
+SERIAL_TIMEOUT ?= 300
+RUN_LOG ?= $(BUILD)/board.log
+
+flash: $(BIN)
+ifeq ($(FLASH_BACKEND),openocd)
+	$(OPENOCD) -f $(OPENOCD_INTERFACE) -f $(OPENOCD_TARGET) \
+		-c init \
+		-c "reset halt" \
+		-c "flash write_image erase $< $(OPENOCD_FLASH_ADDR) bin" \
+		-c "verify_image $< $(OPENOCD_FLASH_ADDR) bin" \
+		-c "reset halt" \
+		-c shutdown
+else
+	st-flash write $< 0x8000000
+endif
+
+reset:
+ifeq ($(FLASH_BACKEND),openocd)
+	$(OPENOCD) -f $(OPENOCD_INTERFACE) -f $(OPENOCD_TARGET) \
+		-c init \
+		-c "reset run" \
+		-c shutdown
+else
+	st-flash reset
+endif
+
+monitor:
+	stty -F $(SERIAL) 115200 cs8 -cstopb -parenb -ixon -ixoff -crtscts raw -echo
+	timeout $(SERIAL_TIMEOUT) cat $(SERIAL)
+
+test-board: flash
+	mkdir -p $(dir $(RUN_LOG))
+	stty -F $(SERIAL) 115200 cs8 -cstopb -parenb -ixon -ixoff -crtscts raw -echo
+	(timeout $(SERIAL_TIMEOUT) awk '{ line=$$0; gsub(/\r/, "", line); \
+		if (line == "ANSA BCH Section 5 STM32F407") started=1; \
+		if (started) { print line; fflush(); } \
+		if (started && line == "#") exit 0; }' $(SERIAL) | tee $(RUN_LOG)) & \
+	pid=$$!; sleep 0.5; st-flash reset; wait $$pid
+	python3 scripts/summarize.py $(RUN_LOG) | tee $(BUILD)/summary.md
+
+timing:
+	$(MAKE) TIMING=1 TIMING_SAMPLES=$(TIMING_SAMPLES) \
+		TIMING_REPETITIONS=$(TIMING_REPETITIONS) TIMING_BAUD=$(TIMING_BAUD) \
+		TIMING_TABLE9=$(TIMING_TABLE9) LEAKY_FASTPATH=$(LEAKY_FASTPATH) \
+		TIMING_CODE_MASK=$(TIMING_CODE_MASK) \
+		TIMING_FRONTEND_PAD=$(TIMING_FRONTEND_PAD) all
+
+timing-board:
+	$(MAKE) TIMING=1 BUILD=build/timing TIMING_SAMPLES=$(TIMING_SAMPLES) \
+		TIMING_REPETITIONS=$(TIMING_REPETITIONS) TIMING_BAUD=$(TIMING_BAUD) \
+		TIMING_TABLE9=$(TIMING_TABLE9) LEAKY_FASTPATH=$(LEAKY_FASTPATH) \
+		TIMING_CODE_MASK=$(TIMING_CODE_MASK) \
+		TIMING_FRONTEND_PAD=$(TIMING_FRONTEND_PAD) all
+	st-flash write build/timing/$(TARGET).bin 0x8000000
+	python3 scripts/collect-timing.py --serial $(SERIAL) --reset \
+		--baud $(TIMING_BAUD) --samples $(TIMING_SAMPLES) \
+		--repetitions $(TIMING_REPETITIONS) --table9 $(TIMING_TABLE9) \
+		--out build/timing/campaign
+
+timing-chunked-board:
+	$(MAKE) TIMING=1 BUILD=build/timing-chunk \
+		TIMING_SAMPLES=$(TIMING_CHUNK_SAMPLES) \
+		TIMING_REPETITIONS=$(TIMING_REPETITIONS) \
+		TIMING_BAUD=$(TIMING_BAUD) TIMING_TABLE9=$(TIMING_TABLE9) \
+		LEAKY_FASTPATH=$(LEAKY_FASTPATH) \
+		TIMING_CODE_MASK=$(TIMING_CODE_MASK) \
+		TIMING_FRONTEND_PAD=$(TIMING_FRONTEND_PAD) all
+	st-flash write build/timing-chunk/$(TARGET).bin 0x8000000
+	python3 scripts/collect-timing-chunked.py \
+		--serial $(SERIAL) --baud $(TIMING_BAUD) \
+		--samples-per-chunk $(TIMING_CHUNK_SAMPLES) \
+		--chunks $(TIMING_CHUNKS) \
+		--repetitions $(TIMING_REPETITIONS) \
+		--table9 $(TIMING_TABLE9) --out $(TIMING_CHUNK_OUT)
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(OBJS:.o=.d)
